@@ -5,6 +5,7 @@ import inspect
 import re
 from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator
 from copy import copy, deepcopy
+from datetime import datetime
 from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, TypedDict, TypeVar, cast
 
@@ -25,7 +26,12 @@ from tortoise.exceptions import (
 )
 from tortoise.expressions import Expression
 from tortoise.fields.base import Field
-from tortoise.fields.data import IntField
+from tortoise.fields.data import (
+    CharEnumFieldInstance,
+    DatetimeField,
+    IntEnumFieldInstance,
+    IntField,
+)
 from tortoise.fields.relational import (
     BackwardFKRelation,
     BackwardOneToOneRelation,
@@ -50,6 +56,7 @@ from tortoise.queryset import (
 )
 from tortoise.router import router
 from tortoise.signals import Signals
+from tortoise.timezone import get_default_timezone, get_use_tz
 from tortoise.transactions import in_transaction
 
 if TYPE_CHECKING:
@@ -182,6 +189,35 @@ def _get_comments(cls: type[Model]) -> dict[str, str]:
 
 def _none_or(convert: Callable[[Any], Any]) -> Callable[[Any], Any]:
     return lambda value: None if value is None else convert(value)
+
+
+def _get_row_converter(field: Field) -> Callable[[Any], Any]:
+    """Return ``field.to_python_value``, or a faster equivalent for common DB values."""
+    to_python_value = field.to_python_value
+    implementation = field.__class__.to_python_value
+
+    if implementation in (
+        CharEnumFieldInstance.to_python_value,
+        IntEnumFieldInstance.to_python_value,
+    ):
+        members = field.enum_type._value2member_map_  # type: ignore[attr-defined]
+
+        def convert_enum(value: Any) -> Any:
+            # Calling the enum class is slow, so look up the member directly
+            return members[value] if value in members else to_python_value(value)
+
+        return convert_enum
+
+    if implementation is DatetimeField.to_python_value:
+
+        def convert_datetime(value: Any) -> Any:
+            if isinstance(value, datetime) and value.tzinfo is not None and get_use_tz():
+                return value.astimezone(get_default_timezone())
+            return to_python_value(value)
+
+        return convert_datetime
+
+    return to_python_value
 
 
 class MetaInfo:
@@ -530,7 +566,7 @@ class MetaInfo:
             (prefix + key, name, _none_or(field.field_type))
             for key, name, field in self.db_default_fields
         ] + [
-            (prefix + key, name, field.to_python_value)
+            (prefix + key, name, _get_row_converter(field))
             for key, name, field in self.db_complex_fields
         ]
         custom_generated_pk = self.db_pk_column not in self.generated_db_fields
