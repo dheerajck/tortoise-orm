@@ -180,6 +180,10 @@ def _get_comments(cls: type[Model]) -> dict[str, str]:
     return comments
 
 
+def _none_or(convert: Callable[[Any], Any]) -> Callable[[Any], Any]:
+    return lambda value: None if value is None else convert(value)
+
+
 class MetaInfo:
     __slots__ = (
         "_default_ordering",
@@ -187,6 +191,7 @@ class MetaInfo:
         "_inited",
         "_model",
         "_ordering_validated",
+        "_row_loaders",
         "abstract",
         "app",
         "backward_fk_fields",
@@ -261,6 +266,7 @@ class MetaInfo:
         self.db_native_fields: list[tuple[str, str, Field]] = []
         self.db_default_fields: list[tuple[str, str, Field]] = []
         self.db_complex_fields: list[tuple[str, str, Field]] = []
+        self._row_loaders: dict[str, Callable[[Any], Model] | None] = {}
         self.db_default_db_columns: tuple[str, ...] = ()
         self.fetch_db_defaults: bool = getattr(meta, "fetch_db_defaults", True)
 
@@ -478,6 +484,7 @@ class MetaInfo:
         self.db_default_fields.clear()
         self.db_complex_fields.clear()
         self.db_native_fields.clear()
+        self._row_loaders.clear()
 
         for key in self.db_fields:
             model_field = self.fields_db_projection_reverse[key]
@@ -492,6 +499,57 @@ class MetaInfo:
                 self.db_default_fields.append((key, model_field, field))
             else:
                 self.db_complex_fields.append((key, model_field, field))
+
+    def get_row_loader(self, prefix: str = "") -> Callable[[Any], Model] | None:
+        """
+        Return a function that builds a model instance from a DB row with all model columns.
+
+        It does the same as ``Model._init_from_db``, but reads the row directly, without
+        unpacking it to keyword arguments first.
+
+        :param prefix: What the row puts before each column name, e.g. ``"author."``.
+        :return: ``None`` if the model customizes instance creation, so that
+            ``Model._init_from_db`` has to be used.
+        """
+        try:
+            return self._row_loaders[prefix]
+        except KeyError:
+            loader = self._row_loaders[prefix] = self._build_row_loader(prefix)
+            return loader
+
+    def _build_row_loader(self, prefix: str) -> Callable[[Any], Model] | None:
+        model = self._model
+        if (
+            model._init_from_db.__func__ is not Model._init_from_db.__func__  # type: ignore[attr-defined]
+            or model.__new__ is not object.__new__
+        ):
+            return None
+
+        native_fields = [(prefix + key, name) for key, name, _ in self.db_native_fields]
+        converted_fields = [
+            (prefix + key, name, _none_or(field.field_type))
+            for key, name, field in self.db_default_fields
+        ] + [
+            (prefix + key, name, field.to_python_value)
+            for key, name, field in self.db_complex_fields
+        ]
+        custom_generated_pk = self.db_pk_column not in self.generated_db_fields
+        new = object.__new__
+        set_attribute = object.__setattr__  # bypass __setattr__ override for performance
+
+        def load(row: Any) -> Model:
+            instance = new(model)
+            set_attribute(instance, "_partial", False)
+            set_attribute(instance, "_saved_in_db", True)
+            set_attribute(instance, "_custom_generated_pk", custom_generated_pk)
+            set_attribute(instance, "_await_when_save", {})
+            for key, name in native_fields:
+                set_attribute(instance, name, row[key])
+            for key, name, convert in converted_fields:
+                set_attribute(instance, name, convert(row[key]))
+            return instance
+
+        return load
 
     def _generate_filters(self) -> None:
         get_overridden_filter_func = self.db.executor_class.get_overridden_filter_func
