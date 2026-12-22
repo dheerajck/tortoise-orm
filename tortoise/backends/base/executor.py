@@ -107,6 +107,69 @@ class BaseExecutor:
         sql = " ".join((self.EXPLAIN_PREFIX, sql))
         return (await self.db.execute_query(sql))[1]
 
+    @staticmethod
+    def _get_model_loader(
+        model: type[Model], columns: Sequence[str], prefix: str = ""
+    ) -> Callable[[Any], Model]:
+        """Return a function that builds a ``model`` instance from ``columns`` of a row."""
+        if model._meta.db_fields.issubset(column[len(prefix) :] for column in columns):
+            loader = model._meta.get_row_loader(prefix)
+            if loader is not None:
+                return loader
+
+        # Partial models (.only() query) and models with custom instance creation
+        names = [(column[len(prefix) :], column) for column in columns]
+        return lambda row: model._init_from_db(**{name: row[column] for name, column in names})
+
+    def _get_instance_builder(self, columns: list[str]) -> Callable[[Any], Model]:
+        """
+        Return a function that builds an instance, with its ``select_related()`` objects,
+        from a row with ``columns``.
+        """
+        if not self.select_related_idx:
+            return self._get_model_loader(self.model, columns)
+
+        _, current_idx, _, _, root_path = self.select_related_idx[0]
+        load_root = self._get_model_loader(self.model, columns[:current_idx])
+        if len(self.select_related_idx) == 1:
+            return load_root
+
+        related = []
+        for model, count, *__, full_path in self.select_related_idx[1:]:
+            (*parent_path, attr) = full_path
+            related_columns = columns[current_idx : current_idx + count]
+            # Related columns are named "table.column"
+            prefix = related_columns[0].split(".", 1)[0] + "." if related_columns else ""
+            related.append(
+                (
+                    tuple(parent_path),
+                    (*parent_path, attr),
+                    f"_{attr}",
+                    # 0 signals that an empty "filler" object should be created in the case
+                    # where a field of related model is selected but model itself isn't,
+                    # e.g. .only("relatedmodel__field")
+                    count == 0,
+                    related_columns,
+                    self._get_model_loader(model, related_columns, prefix),
+                )
+            )
+            current_idx += count
+
+        def build_instance(row: Any) -> Model:
+            instance = load_root(row)
+            instances: dict[Any, Any] = {root_path: instance}
+            for parent_path, path, attr, is_filler, related_columns, load in related:
+                obj = None
+                if is_filler or any([row[column] for column in related_columns]):
+                    obj = load(row)
+                    instances[path] = obj
+                parent = instances.get(parent_path)
+                if parent is not None:
+                    object.__setattr__(parent, attr, obj)
+            return instance
+
+        return build_instance
+
     async def execute_select(
         self,
         sql: str,
@@ -115,45 +178,16 @@ class BaseExecutor:
     ) -> list:
         _, raw_results = await self.db.execute_query(sql, values)
         instance_list = []
-        if self.select_related_idx:
-            _split_cache: dict[str, str] = {}
         for row_idx, row in enumerate(raw_results):
-            if row_idx != 0 and row_idx % CHUNK_SIZE == 0:
+            if row_idx == 0:
+                # Relations that share a parent select the parent's columns more than once
+                build_instance = self._get_instance_builder(list(dict.fromkeys(row.keys())))
+            elif row_idx % CHUNK_SIZE == 0:
                 # Forcibly yield to the event loop to avoid blocking the event loop
                 # when selecting a large number of rows
                 await asyncio.sleep(0)
 
-            if self.select_related_idx:
-                _, current_idx, _, _, path = self.select_related_idx[0]
-                row_items = list(dict(row).items())
-                instance: Model = self.model._init_from_db(**dict(row_items[:current_idx]))
-                instances: dict[Any, Any] = {path: instance}
-                for model, index, *__, full_path in self.select_related_idx[1:]:
-                    (*path, attr) = full_path
-                    related_items = row_items[current_idx : current_idx + index]
-                    if any(v for _, v in related_items):
-                        related_kwargs = {}
-                        for k, v in related_items:
-                            fname = _split_cache.get(k)
-                            if fname is None:
-                                fname = _split_cache[k] = k.split(".", 1)[1]
-                            related_kwargs[fname] = v
-                        obj = model._init_from_db(**related_kwargs)
-                    elif index == 0:
-                        # 0 signals that an empty "filler" object should be created in the case
-                        # where a field of related model is selected but model itself isn't,
-                        # e.g. .only("relatedmodel__field")
-                        obj = model._init_from_db()
-                    else:
-                        obj = None
-                    target = instances.get(tuple(path))
-                    if target is not None:
-                        object.__setattr__(target, f"_{attr}", obj)
-                    if obj is not None:
-                        instances[(*path, attr)] = obj
-                    current_idx += index
-            else:
-                instance = self.model._init_from_db(**row)
+            instance = build_instance(row)
             if custom_fields:
                 for field in custom_fields:
                     object.__setattr__(instance, field, row[field])

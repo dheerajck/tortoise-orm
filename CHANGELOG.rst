@@ -10,6 +10,10 @@ Changelog
 Unreleased
 ----------
 
+Changed
+^^^^^^^
+- Faster creation of model instances from database rows, with and without ``select_related()``.
+
 Fixed
 ^^^^^
 - Fixed cross-app dependency handling in ``MigrationGraph.leaf_nodes()``/``root_nodes()`` causing ``app.__latest__``/``app.__first__`` migrations to no-op. (#2307)
